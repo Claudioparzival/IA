@@ -7,7 +7,36 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Animation/AnimInstance.h"
 #include "UObject/ConstructorHelpers.h"
+#include "Engine/DamageEvents.h"
+#include "EngineUtils.h"
+#include "HAL/IConsoleManager.h"
 #include "DrawDebugHelpers.h"
+#include "IA.h"
+
+namespace NPCConsole
+{
+	/** npc.Damage <cantidad>: daña a todos los NPC (para probar la mutación de la matriz con salud baja) */
+	static void Damage(const TArray<FString>& Args, UWorld* World)
+	{
+		const float Amount = Args.Num() > 0 ? FCString::Atof(*Args[0]) : 25.0f;
+		for (TActorIterator<ANPCCharacter> It(World); It; ++It)
+		{
+			It->TakeDamage(Amount, FDamageEvent(), nullptr, nullptr);
+		}
+	}
+
+	/** npc.Heal: restaura la salud de todos los NPC */
+	static void Heal(const TArray<FString>& Args, UWorld* World)
+	{
+		for (TActorIterator<ANPCCharacter> It(World); It; ++It)
+		{
+			It->SetHealth(It->MaxHealth);
+		}
+	}
+
+	static FAutoConsoleCommandWithWorldAndArgs DamageCommand(TEXT("npc.Damage"), TEXT("npc.Damage <cantidad> - Daña a todos los NPC (por defecto 25)"), FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&Damage));
+	static FAutoConsoleCommandWithWorldAndArgs HealCommand(TEXT("npc.Heal"), TEXT("npc.Heal - Restaura la salud de todos los NPC"), FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&Heal));
+}
 
 ANPCCharacter::ANPCCharacter()
 {
@@ -44,7 +73,22 @@ void ANPCCharacter::BeginPlay()
 	Super::BeginPlay();
 
 	SpawnLocation = GetActorLocation();
+	SpawnRight = GetActorRightVector();
+	CurrentHealth = MaxHealth;
 	SetMoveSpeed(PatrolSpeed);
+}
+
+float ANPCCharacter::TakeDamage(float DamageAmount, FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser)
+{
+	const float Damage = Super::TakeDamage(DamageAmount, DamageEvent, EventInstigator, DamageCauser);
+	SetHealth(CurrentHealth - Damage);
+	return Damage;
+}
+
+void ANPCCharacter::SetHealth(float NewHealth)
+{
+	CurrentHealth = FMath::Clamp(NewHealth, 0.0f, MaxHealth);
+	UE_LOG(LogIA, Log, TEXT("%s: salud %.0f / %.0f (%.0f%%)"), *GetName(), CurrentHealth, MaxHealth, GetHealthRatio() * 100.0f);
 }
 
 void ANPCCharacter::GetPatrolLocations(TArray<FVector>& OutLocations) const
@@ -63,7 +107,7 @@ void ANPCCharacter::GetPatrolLocations(TArray<FVector>& OutLocations) const
 	if (OutLocations.Num() < 2)
 	{
 		OutLocations.Reset();
-		const FVector Offset = GetActorRightVector() * AutoPatrolDistance;
+		const FVector Offset = SpawnRight * AutoPatrolDistance;
 		OutLocations.Add(SpawnLocation + Offset);
 		OutLocations.Add(SpawnLocation - Offset);
 	}
@@ -82,5 +126,9 @@ void ANPCCharacter::SetFaceFocusMode(bool bEnable)
 
 void ANPCCharacter::ShowStateText(const FString& Text, const FColor& Color, float Duration) const
 {
-	DrawDebugString(GetWorld(), FVector(0.0f, 0.0f, 120.0f), Text, const_cast<ANPCCharacter*>(this), Color, Duration, true, 1.5f);
+	ANPCCharacter* MutableThis = const_cast<ANPCCharacter*>(this);
+	DrawDebugString(GetWorld(), FVector(0.0f, 0.0f, 130.0f), Text, MutableThis, Color, Duration, true, 1.5f);
+
+	const FString Info = FString::Printf(TEXT("HP %.0f%%  |  Markov: %s"), GetHealthRatio() * 100.0f, *UEnum::GetDisplayValueAsText(CurrentTactic).ToString());
+	DrawDebugString(GetWorld(), FVector(0.0f, 0.0f, 110.0f), Info, MutableThis, GetHealthRatio() < 0.3f ? FColor::Red : FColor::White, Duration, true, 1.2f);
 }

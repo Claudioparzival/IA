@@ -2,7 +2,10 @@
 
 #include "NPCStateTreeUtility.h"
 #include "NPCCharacter.h"
+#include "NPCAIController.h"
+#include "NPCGameplayTags.h"
 #include "StateTreeExecutionContext.h"
+#include "StateTreeAsyncExecutionContext.h"
 #include "AIController.h"
 #include "Navigation/PathFollowingComponent.h"
 #include "Kismet/GameplayStatics.h"
@@ -10,6 +13,7 @@
 #include "EnvironmentQuery/EnvQuery.h"
 #include "EnvironmentQuery/EnvQueryManager.h"
 #include "DrawDebugHelpers.h"
+#include "IA.h"
 
 namespace NPCStateTree
 {
@@ -17,6 +21,36 @@ namespace NPCStateTree
 	static APawn* GetPlayerPawn(const AActor* WorldContext)
 	{
 		return WorldContext ? UGameplayStatics::GetPlayerPawn(WorldContext, 0) : nullptr;
+	}
+
+	/** Objetivo de combate: el enlazado, si no el percibido por el controlador, si no el jugador */
+	static AActor* GetCombatTarget(AActor* BoundTarget, const AAIController* Controller, const AActor* WorldContext)
+	{
+		if (BoundTarget)
+		{
+			return BoundTarget;
+		}
+
+		if (const ANPCAIController* NPCController = Cast<ANPCAIController>(Controller))
+		{
+			if (AActor* Perceived = NPCController->GetTargetActor())
+			{
+				return Perceived;
+			}
+		}
+
+		return GetPlayerPawn(WorldContext);
+	}
+
+	static const TCHAR* GetTacticLabel(ETacticalState Tactic)
+	{
+		switch (Tactic)
+		{
+		case ETacticalState::Flank:		return TEXT("FLANQUEO");
+		case ETacticalState::TakeCover:	return TEXT("COBERTURA");
+		case ETacticalState::Pressure:	return TEXT("PRESION");
+		default:						return TEXT("TACTICO");
+		}
 	}
 }
 
@@ -49,6 +83,146 @@ FText FNPCPlayerInRangeCondition::GetDescription(const FGuid& ID, FStateTreeData
 #endif
 
 ////////////////////////////////////////////////////////////////////
+// NPC: Perception Target (tarea global)
+
+EStateTreeRunStatus FNPCPerceptionTargetTask::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
+{
+	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+
+	ANPCAIController* NPCController = Cast<ANPCAIController>(InstanceData.AIController);
+	if (!NPCController)
+	{
+		UE_LOG(LogIA, Warning, TEXT("NPC: Perception Target requiere un ANPCAIController"));
+		return EStateTreeRunStatus::Failed;
+	}
+
+	// valor inicial
+	InstanceData.TargetActor = NPCController->GetTargetActor();
+	InstanceData.bHasTarget = NPCController->HasTarget();
+
+	// a partir de aquí sólo se actualiza cuando la percepción cambia (sin Tick, sin polling)
+	InstanceData.TargetChangedHandle = NPCController->OnTargetChanged.AddLambda(
+		[WeakContext = Context.MakeWeakExecutionContext()](AActor* NewTarget, bool bNewHasTarget)
+		{
+			FStateTreeStrongExecutionContext StrongContext = WeakContext.MakeStrongExecutionContext();
+			if (FNPCPerceptionTargetTaskInstanceData* Data = StrongContext.GetInstanceDataPtr<FNPCPerceptionTargetTaskInstanceData>())
+			{
+				Data->TargetActor = NewTarget;
+				Data->bHasTarget = bNewHasTarget;
+			}
+		});
+
+	return EStateTreeRunStatus::Running;
+}
+
+void FNPCPerceptionTargetTask::ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
+{
+	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+
+	if (ANPCAIController* NPCController = Cast<ANPCAIController>(InstanceData.AIController))
+	{
+		NPCController->OnTargetChanged.Remove(InstanceData.TargetChangedHandle);
+	}
+
+	InstanceData.TargetChangedHandle.Reset();
+}
+
+#if WITH_EDITOR
+FText FNPCPerceptionTargetTask::GetDescription(const FGuid& ID, FStateTreeDataView InstanceDataView, const IStateTreeBindingLookup& BindingLookup, EStateTreeNodeFormatting Formatting) const
+{
+	return FText::FromString(TEXT("<b>Perception Target</b> (TargetActor, bHasTarget)"));
+}
+#endif
+
+////////////////////////////////////////////////////////////////////
+// NPC: Markov Tactic Selector
+
+EStateTreeRunStatus FNPCMarkovTacticTask::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
+{
+	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+
+	ANPCCharacter* NPC = Cast<ANPCCharacter>(InstanceData.Actor);
+	if (!NPC)
+	{
+		return EStateTreeRunStatus::Failed;
+	}
+
+	// 1) fila de la matriz según el estado ACTUAL (primer orden: sólo depende del estado anterior)
+	InstanceData.PreviousState = NPC->CurrentTactic;
+
+	FNPCTacticProbabilities Row;
+	switch (InstanceData.PreviousState)
+	{
+	case ETacticalState::Flank:		Row = InstanceData.FromFlank; break;
+	case ETacticalState::TakeCover:	Row = InstanceData.FromTakeCover; break;
+	case ETacticalState::Pressure:	Row = InstanceData.FromPressure; break;
+	default:						Row = InstanceData.FromNone; break;
+	}
+	Row = Row.GetNormalized();
+
+	// 2) mutación dinámica con salud baja: P(Cobertura) >= 0.80
+	InstanceData.bLowHealthMutation = NPC->GetHealthRatio() < InstanceData.LowHealthThreshold;
+	if (InstanceData.bLowHealthMutation)
+	{
+		Row = Row.WithMinCover(InstanceData.LowHealthMinCover);
+	}
+	InstanceData.EffectiveRow = Row;
+
+	const float P_Flanquear = Row.P_Flanquear;
+	const float P_Cobertura = Row.P_Cobertura;
+
+	// 3) muestreo estocástico
+	ETacticalState NextState;
+	const float RandomVal = FMath::FRandRange(0.0f, 1.0f);
+	if (RandomVal < P_Flanquear)
+	{
+		NextState = ETacticalState::Flank;
+	}
+	else if (RandomVal < (P_Flanquear + P_Cobertura))
+	{
+		NextState = ETacticalState::TakeCover;
+	}
+	else
+	{
+		NextState = ETacticalState::Pressure;
+	}
+
+	InstanceData.RandomVal = RandomVal;
+	InstanceData.NextState = NextState;
+	NPC->CurrentTactic = NextState;
+
+	const FString Message = FString::Printf(TEXT("Markov: %s -> %s | rand=%.2f | P=[F %.2f, C %.2f, P %.2f] | HP %.0f%%%s"),
+		*UEnum::GetDisplayValueAsText(InstanceData.PreviousState).ToString(),
+		*UEnum::GetDisplayValueAsText(NextState).ToString(),
+		RandomVal, Row.P_Flanquear, Row.P_Cobertura, Row.P_Presion,
+		NPC->GetHealthRatio() * 100.0f,
+		InstanceData.bLowHealthMutation ? TEXT(" (SALUD BAJA: matriz mutada)") : TEXT(""));
+
+	UE_LOG(LogIA, Log, TEXT("%s"), *Message);
+	if (GEngine)
+	{
+		GEngine->AddOnScreenDebugMessage(-1, 4.0f, InstanceData.bLowHealthMutation ? FColor::Red : FColor::Cyan, Message);
+	}
+
+	// 4) avisar al StateTree: las transiciones On Event llevan al estado táctico elegido
+	switch (NextState)
+	{
+	case ETacticalState::Flank:		Context.SendEvent(TAG_NPC_Tactic_Flank); break;
+	case ETacticalState::TakeCover:	Context.SendEvent(TAG_NPC_Tactic_TakeCover); break;
+	default:						Context.SendEvent(TAG_NPC_Tactic_Pressure); break;
+	}
+
+	return EStateTreeRunStatus::Running;
+}
+
+#if WITH_EDITOR
+FText FNPCMarkovTacticTask::GetDescription(const FGuid& ID, FStateTreeDataView InstanceDataView, const IStateTreeBindingLookup& BindingLookup, EStateTreeNodeFormatting Formatting) const
+{
+	return FText::FromString(TEXT("<b>Markov</b> sample next tactic"));
+}
+#endif
+
+////////////////////////////////////////////////////////////////////
 // NPC: Patrol
 
 EStateTreeRunStatus FNPCPatrolTask::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
@@ -62,6 +236,9 @@ EStateTreeRunStatus FNPCPatrolTask::EnterState(FStateTreeExecutionContext& Conte
 	}
 
 	NPC->SetMoveSpeed(NPC->PatrolSpeed);
+
+	// al volver a patrullar, la cadena de Markov empieza de nuevo en el próximo encuentro
+	NPC->CurrentTactic = ETacticalState::None;
 
 	// empezamos caminando hacia el punto actual
 	InstanceData.bMoving = false;
@@ -167,6 +344,7 @@ EStateTreeRunStatus FNPCChasePlayerTask::EnterState(FStateTreeExecutionContext& 
 
 	// forzar el cálculo de camino en el primer Tick
 	InstanceData.RepathRemaining = 0.0f;
+	InstanceData.TimeRemaining = InstanceData.Duration;
 
 	return EStateTreeRunStatus::Running;
 }
@@ -175,8 +353,8 @@ EStateTreeRunStatus FNPCChasePlayerTask::Tick(FStateTreeExecutionContext& Contex
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
 
-	APawn* Player = NPCStateTree::GetPlayerPawn(InstanceData.Actor);
-	if (!Player || !InstanceData.AIController)
+	AActor* Target = NPCStateTree::GetCombatTarget(InstanceData.TargetActor, InstanceData.AIController, InstanceData.Actor);
+	if (!Target || !InstanceData.AIController)
 	{
 		return EStateTreeRunStatus::Failed;
 	}
@@ -185,12 +363,21 @@ EStateTreeRunStatus FNPCChasePlayerTask::Tick(FStateTreeExecutionContext& Contex
 	if (InstanceData.RepathRemaining <= 0.0f)
 	{
 		InstanceData.RepathRemaining = InstanceData.RepathInterval;
-		InstanceData.AIController->MoveToActor(Player, InstanceData.AcceptanceRadius);
+		InstanceData.AIController->MoveToActor(Target, InstanceData.AcceptanceRadius);
 	}
 
 	if (const ANPCCharacter* NPC = Cast<ANPCCharacter>(InstanceData.Actor))
 	{
-		NPC->ShowStateText(TEXT("PERSIGUIENDO!"), FColor::Orange);
+		NPC->ShowStateText(FString::Printf(TEXT("%s: avanzando al objetivo"), NPCStateTree::GetTacticLabel(NPC->CurrentTactic)), FColor::Orange);
+	}
+
+	if (InstanceData.Duration > 0.0f)
+	{
+		InstanceData.TimeRemaining -= DeltaTime;
+		if (InstanceData.TimeRemaining <= 0.0f)
+		{
+			return EStateTreeRunStatus::Succeeded;
+		}
 	}
 
 	return EStateTreeRunStatus::Running;
@@ -214,7 +401,7 @@ void FNPCChasePlayerTask::ExitState(FStateTreeExecutionContext& Context, const F
 #if WITH_EDITOR
 FText FNPCChasePlayerTask::GetDescription(const FGuid& ID, FStateTreeDataView InstanceDataView, const IStateTreeBindingLookup& BindingLookup, EStateTreeNodeFormatting Formatting) const
 {
-	return FText::FromString(TEXT("<b>Chase</b> the player"));
+	return FText::FromString(TEXT("<b>Chase</b> the target"));
 }
 #endif
 
@@ -268,7 +455,7 @@ FText FNPCGreetPlayerTask::GetDescription(const FGuid& ID, FStateTreeDataView In
 #endif
 
 ////////////////////////////////////////////////////////////////////
-// NPC: Find Vantage Point (EQS)
+// NPC: Run EQS Query (Best Location)
 
 void FNPCFindVantagePointTask::RunQuery(FInstanceDataType& InstanceData) const
 {
@@ -294,12 +481,14 @@ EStateTreeRunStatus FNPCFindVantagePointTask::EnterState(FStateTreeExecutionCont
 
 	if (!InstanceData.Actor || !InstanceData.Query)
 	{
+		UE_LOG(LogIA, Warning, TEXT("NPC: Run EQS Query: falta asignar el Query en el StateTree"));
 		return EStateTreeRunStatus::Failed;
 	}
 
 	InstanceData.Result = MakeShared<FNPCVantageQueryResult>();
 	InstanceData.LastVersion = 0;
 	InstanceData.bHasResult = false;
+	InstanceData.BestLocation = FVector::ZeroVector;
 	InstanceData.RequeryRemaining = InstanceData.RequeryInterval;
 
 	RunQuery(InstanceData);
@@ -315,7 +504,7 @@ EStateTreeRunStatus FNPCFindVantagePointTask::Tick(FStateTreeExecutionContext& C
 	if (InstanceData.Result.IsValid() && InstanceData.Result->Version != InstanceData.LastVersion)
 	{
 		InstanceData.LastVersion = InstanceData.Result->Version;
-		InstanceData.VantagePoint = InstanceData.Result->Location;
+		InstanceData.BestLocation = InstanceData.Result->Location;
 		InstanceData.bHasResult = true;
 	}
 
@@ -329,7 +518,7 @@ EStateTreeRunStatus FNPCFindVantagePointTask::Tick(FStateTreeExecutionContext& C
 
 	if (InstanceData.bHasResult)
 	{
-		DrawDebugSphere(InstanceData.Actor->GetWorld(), InstanceData.VantagePoint, 30.0f, 12, FColor::Yellow);
+		DrawDebugSphere(InstanceData.Actor->GetWorld(), InstanceData.BestLocation, 30.0f, 12, FColor::Yellow);
 	}
 
 	return EStateTreeRunStatus::Running;
@@ -355,7 +544,7 @@ void FNPCFindVantagePointTask::ExitState(FStateTreeExecutionContext& Context, co
 FText FNPCFindVantagePointTask::GetDescription(const FGuid& ID, FStateTreeDataView InstanceDataView, const IStateTreeBindingLookup& BindingLookup, EStateTreeNodeFormatting Formatting) const
 {
 	const FInstanceDataType* InstanceData = InstanceDataView.GetPtr<FInstanceDataType>();
-	return FText::FromString(FString::Printf(TEXT("<b>Find Vantage Point</b> %s"), *GetNameSafe(InstanceData ? InstanceData->Query.Get() : nullptr)));
+	return FText::FromString(FString::Printf(TEXT("<b>Run EQS</b> %s"), *GetNameSafe(InstanceData ? InstanceData->Query.Get() : nullptr)));
 }
 #endif
 
@@ -377,10 +566,10 @@ EStateTreeRunStatus FNPCMoveToPointTask::EnterState(FStateTreeExecutionContext& 
 		NPC->SetMoveSpeed(NPC->ChaseSpeed);
 	}
 
-	// mirar al jugador: la vista de la percepción sigue la rotación de control, así no lo pierde al reposicionarse
+	// mirar al objetivo: la vista de la percepción sigue la rotación de control, así no lo pierde al reposicionarse
 	if (InstanceData.bFacePlayer)
 	{
-		InstanceData.AIController->SetFocus(NPCStateTree::GetPlayerPawn(InstanceData.Actor), EAIFocusPriority::Gameplay);
+		InstanceData.AIController->SetFocus(NPCStateTree::GetCombatTarget(InstanceData.FocusTarget, InstanceData.AIController, InstanceData.Actor), EAIFocusPriority::Gameplay);
 		if (NPC)
 		{
 			NPC->SetFaceFocusMode(true);
@@ -388,6 +577,9 @@ EStateTreeRunStatus FNPCMoveToPointTask::EnterState(FStateTreeExecutionContext& 
 	}
 
 	InstanceData.bHasRequested = false;
+	InstanceData.bArrived = false;
+	InstanceData.WaitElapsed = 0.0f;
+	InstanceData.HoldRemaining = InstanceData.HoldTime;
 
 	return EStateTreeRunStatus::Running;
 }
@@ -403,12 +595,21 @@ EStateTreeRunStatus FNPCMoveToPointTask::Tick(FStateTreeExecutionContext& Contex
 		return EStateTreeRunStatus::Failed;
 	}
 
+	const TCHAR* Label = NPCStateTree::GetTacticLabel(NPC->CurrentTactic);
+
 	// Destination llega por Property Binding desde la tarea EQS; ZeroVector = todavía sin resultado
 	const bool bValid = InstanceData.bDestinationValid && !InstanceData.Destination.IsNearlyZero();
 
 	if (!bValid)
 	{
-		NPC->ShowStateText(TEXT("TACTICO: buscando punto (EQS)..."), FColor::Yellow);
+		InstanceData.WaitElapsed += DeltaTime;
+		if (InstanceData.MaxWaitForDestination > 0.0f && InstanceData.WaitElapsed > InstanceData.MaxWaitForDestination)
+		{
+			UE_LOG(LogIA, Log, TEXT("%s: el EQS no encontró puntos, se vuelve a decidir"), Label);
+			return EStateTreeRunStatus::Failed;
+		}
+
+		NPC->ShowStateText(FString::Printf(TEXT("%s: buscando punto (EQS)..."), Label), FColor::Yellow);
 		return EStateTreeRunStatus::Running;
 	}
 
@@ -418,17 +619,35 @@ EStateTreeRunStatus FNPCMoveToPointTask::Tick(FStateTreeExecutionContext& Contex
 	if (bDestinationChanged)
 	{
 		const EPathFollowingRequestResult::Type Result = Controller->MoveToLocation(InstanceData.Destination, InstanceData.AcceptanceRadius);
-		InstanceData.bHasRequested = Result != EPathFollowingRequestResult::Failed;
+		if (Result == EPathFollowingRequestResult::Failed)
+		{
+			UE_LOG(LogIA, Log, TEXT("%s: no hay camino al punto EQS, se vuelve a decidir"), Label);
+			return EStateTreeRunStatus::Failed;
+		}
+
+		InstanceData.bHasRequested = true;
+		InstanceData.bArrived = false;
+		InstanceData.HoldRemaining = InstanceData.HoldTime;
 		InstanceData.LastRequestedDestination = InstanceData.Destination;
 	}
 
 	if (Controller->GetMoveStatus() == EPathFollowingStatus::Moving)
 	{
-		NPC->ShowStateText(TEXT("TACTICO: moviendo a punto de ventaja"), FColor::Yellow);
+		NPC->ShowStateText(FString::Printf(TEXT("%s: moviendo a punto EQS"), Label), FColor::Yellow);
+		return EStateTreeRunStatus::Running;
 	}
-	else
+
+	// llegó
+	InstanceData.bArrived = true;
+	NPC->ShowStateText(FString::Printf(TEXT("%s: en posicion"), Label), FColor::Yellow);
+
+	if (InstanceData.bFinishOnArrival)
 	{
-		NPC->ShowStateText(TEXT("TACTICO: en posicion"), FColor::Yellow);
+		InstanceData.HoldRemaining -= DeltaTime;
+		if (InstanceData.HoldRemaining <= 0.0f)
+		{
+			return EStateTreeRunStatus::Succeeded;
+		}
 	}
 
 	return EStateTreeRunStatus::Running;

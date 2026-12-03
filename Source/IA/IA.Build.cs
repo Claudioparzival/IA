@@ -21,6 +21,8 @@ public class IA : ModuleRules
 			"GameplayAbilities",
 			"GameplayTasks",
 			"UMG",
+			"SlateCore",
+			"Niagara",
 			"Slate"
 		});
 
@@ -41,7 +43,8 @@ public class IA : ModuleRules
 			"IA/Variant_SideScrolling/Gameplay",
 			"IA/Variant_SideScrolling/Interfaces",
 			"IA/Variant_SideScrolling/UI",
-			"IA/NPC"
+			"IA/NPC",
+			"IA/GAS"
 		});
 
 		// Uncomment if you are using Slate UI

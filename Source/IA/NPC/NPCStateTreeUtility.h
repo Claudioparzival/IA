@@ -6,6 +6,7 @@
 #include "StateTreeTaskBase.h"
 #include "StateTreeConditionBase.h"
 #include "EnvironmentQuery/EnvQueryTypes.h"
+#include "NPCTacticalTypes.h"
 
 #include "NPCStateTreeUtility.generated.h"
 
@@ -49,6 +50,137 @@ struct FNPCPlayerInRangeCondition : public FStateTreeConditionCommonBase
 	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
 
 	virtual bool TestCondition(FStateTreeExecutionContext& Context) const override;
+
+#if WITH_EDITOR
+	virtual FText GetDescription(const FGuid& ID, FStateTreeDataView InstanceDataView, const IStateTreeBindingLookup& BindingLookup, EStateTreeNodeFormatting Formatting = EStateTreeNodeFormatting::Text) const override;
+#endif
+};
+
+////////////////////////////////////////////////////////////////////
+// TAREA GLOBAL: objetivo percibido (TargetActor / bHasTarget)
+
+USTRUCT()
+struct FNPCPerceptionTargetTaskInstanceData
+{
+	GENERATED_BODY()
+
+	/** Controlador del NPC (Context Data: AIController) */
+	UPROPERTY(EditAnywhere, Category = "Context")
+	TObjectPtr<AAIController> AIController;
+
+	/** SALIDA: objetivo percibido por la vista. Enlázalo a las tareas que lo necesiten */
+	UPROPERTY(EditAnywhere, Category = "Output")
+	TObjectPtr<AActor> TargetActor;
+
+	/** SALIDA: true mientras el objetivo está en el cono de visión */
+	UPROPERTY(EditAnywhere, Category = "Output")
+	bool bHasTarget = false;
+
+	FDelegateHandle TargetChangedHandle;
+};
+
+/**
+ *  Tarea GLOBAL (va en "Global Tasks" del StateTree).
+ *  No hace Tick: sólo se actualiza cuando el AIController recibe un cambio de estímulo
+ *  (OnTargetPerceptionUpdated) y escribe TargetActor/bHasTarget en el StateTree.
+ */
+USTRUCT(meta = (DisplayName = "NPC: Perception Target", Category = "NPC"))
+struct FNPCPerceptionTargetTask : public FStateTreeTaskCommonBase
+{
+	GENERATED_BODY()
+
+	FNPCPerceptionTargetTask()
+	{
+		bShouldCallTick = false;
+	}
+
+	using FInstanceDataType = FNPCPerceptionTargetTaskInstanceData;
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+
+#if WITH_EDITOR
+	virtual FText GetDescription(const FGuid& ID, FStateTreeDataView InstanceDataView, const IStateTreeBindingLookup& BindingLookup, EStateTreeNodeFormatting Formatting = EStateTreeNodeFormatting::Text) const override;
+#endif
+};
+
+////////////////////////////////////////////////////////////////////
+// TAREA: Cadena de Markov (selector táctico estocástico)
+
+USTRUCT()
+struct FNPCMarkovTacticTaskInstanceData
+{
+	GENERATED_BODY()
+
+	/** Pawn del NPC (salud y memoria del estado actual) */
+	UPROPERTY(EditAnywhere, Category = "Context")
+	TObjectPtr<AActor> Actor;
+
+	/** Fila inicial: distribución al entrar en combate desde la patrulla */
+	UPROPERTY(EditAnywhere, Category = "Parameter|Matriz de transicion")
+	FNPCTacticProbabilities FromNone = FNPCTacticProbabilities(0.40f, 0.30f, 0.30f);
+
+	/** Fila: P(siguiente | actual = Flanquear) */
+	UPROPERTY(EditAnywhere, Category = "Parameter|Matriz de transicion")
+	FNPCTacticProbabilities FromFlank = FNPCTacticProbabilities(0.20f, 0.40f, 0.40f);
+
+	/** Fila: P(siguiente | actual = Cobertura) */
+	UPROPERTY(EditAnywhere, Category = "Parameter|Matriz de transicion")
+	FNPCTacticProbabilities FromTakeCover = FNPCTacticProbabilities(0.45f, 0.20f, 0.35f);
+
+	/** Fila: P(siguiente | actual = Presión) */
+	UPROPERTY(EditAnywhere, Category = "Parameter|Matriz de transicion")
+	FNPCTacticProbabilities FromPressure = FNPCTacticProbabilities(0.40f, 0.40f, 0.20f);
+
+	/** Por debajo de este porcentaje de salud la matriz muta */
+	UPROPERTY(EditAnywhere, Category = "Parameter|Salud baja", meta = (ClampMin = 0, ClampMax = 1))
+	float LowHealthThreshold = 0.30f;
+
+	/** P(Cobertura) mínima cuando la salud es baja */
+	UPROPERTY(EditAnywhere, Category = "Parameter|Salud baja", meta = (ClampMin = 0, ClampMax = 1))
+	float LowHealthMinCover = 0.80f;
+
+	/** SALIDA: estado táctico anterior (estado actual de la cadena antes de muestrear) */
+	UPROPERTY(EditAnywhere, Category = "Output")
+	ETacticalState PreviousState = ETacticalState::None;
+
+	/** SALIDA: estado táctico elegido */
+	UPROPERTY(EditAnywhere, Category = "Output")
+	ETacticalState NextState = ETacticalState::None;
+
+	/** SALIDA: número aleatorio usado en el muestreo */
+	UPROPERTY(EditAnywhere, Category = "Output")
+	float RandomVal = 0.0f;
+
+	/** SALIDA: fila efectiva usada (ya normalizada y mutada si la salud era baja) */
+	UPROPERTY(EditAnywhere, Category = "Output")
+	FNPCTacticProbabilities EffectiveRow;
+
+	/** SALIDA: true si se aplicó la mutación por salud baja */
+	UPROPERTY(EditAnywhere, Category = "Output")
+	bool bLowHealthMutation = false;
+};
+
+/**
+ *  Muestrea el siguiente estado táctico con una Cadena de Markov de primer orden.
+ *  Envía el evento NPC.Tactic.Flank / TakeCover / Pressure para que las transiciones
+ *  del estado lleven al estado táctico elegido.
+ */
+USTRUCT(meta = (DisplayName = "NPC: Markov Tactic Selector", Category = "NPC"))
+struct FNPCMarkovTacticTask : public FStateTreeTaskCommonBase
+{
+	GENERATED_BODY()
+
+	FNPCMarkovTacticTask()
+	{
+		bShouldCallTick = false;
+	}
+
+	using FInstanceDataType = FNPCMarkovTacticTaskInstanceData;
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 
 #if WITH_EDITOR
 	virtual FText GetDescription(const FGuid& ID, FStateTreeDataView InstanceDataView, const IStateTreeBindingLookup& BindingLookup, EStateTreeNodeFormatting Formatting = EStateTreeNodeFormatting::Text) const override;
@@ -104,7 +236,7 @@ struct FNPCPatrolTask : public FStateTreeTaskCommonBase
 };
 
 ////////////////////////////////////////////////////////////////////
-// TAREA: Perseguir al jugador
+// TAREA: Perseguir al objetivo (táctica Presión)
 
 USTRUCT()
 struct FNPCChasePlayerTaskInstanceData
@@ -117,15 +249,24 @@ struct FNPCChasePlayerTaskInstanceData
 	UPROPERTY(EditAnywhere, Category = "Context")
 	TObjectPtr<AAIController> AIController;
 
-	/** Distancia a la que se detiene del jugador */
+	/** Objetivo a perseguir (opcional). Enlázalo a TargetActor de "NPC: Perception Target"; si está vacío usa al jugador */
+	UPROPERTY(EditAnywhere, Category = "Parameter")
+	TObjectPtr<AActor> TargetActor;
+
+	/** Distancia a la que se detiene del objetivo */
 	UPROPERTY(EditAnywhere, Category = "Parameter", meta = (Units = "cm", ClampMin = 0))
-	float AcceptanceRadius = 100.0f;
+	float AcceptanceRadius = 150.0f;
 
 	/** Cada cuánto se recalcula el camino */
 	UPROPERTY(EditAnywhere, Category = "Parameter", meta = (Units = "s", ClampMin = 0.05))
 	float RepathInterval = 0.25f;
 
+	/** Segundos que dura la persecución antes de terminar con Succeeded (0 = sin límite) */
+	UPROPERTY(EditAnywhere, Category = "Parameter", meta = (Units = "s", ClampMin = 0))
+	float Duration = 0.0f;
+
 	float RepathRemaining = 0.0f;
+	float TimeRemaining = 0.0f;
 };
 
 USTRUCT(meta = (DisplayName = "NPC: Chase Player", Category = "NPC"))
@@ -187,7 +328,7 @@ struct FNPCGreetPlayerTask : public FStateTreeTaskCommonBase
 };
 
 ////////////////////////////////////////////////////////////////////
-// TAREA: Buscar punto de ventaja con EQS
+// TAREA: Ejecutar un EQS y publicar el mejor punto (Best Location)
 
 /** Resultado compartido entre la tarea y el callback asíncrono del EQS */
 struct FNPCVantageQueryResult
@@ -206,7 +347,7 @@ struct FNPCFindVantagePointTaskInstanceData
 	UPROPERTY(EditAnywhere, Category = "Context")
 	TObjectPtr<AActor> Actor;
 
-	/** EQS Query a ejecutar (ej. EQ_VantagePoint) */
+	/** EQS Query a ejecutar (EQS_FindCover o EQS_FlankPosition) */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	TObjectPtr<UEnvQuery> Query;
 
@@ -220,7 +361,7 @@ struct FNPCFindVantagePointTaskInstanceData
 
 	/** SALIDA: mejor punto encontrado por el EQS. Enlázalo (Property Binding) al Destination de "NPC: Move To Point" */
 	UPROPERTY(EditAnywhere, Category = "Output")
-	FVector VantagePoint = FVector::ZeroVector;
+	FVector BestLocation = FVector::ZeroVector;
 
 	/** SALIDA: true cuando ya hay al menos un resultado válido */
 	UPROPERTY(EditAnywhere, Category = "Output")
@@ -232,7 +373,7 @@ struct FNPCFindVantagePointTaskInstanceData
 	TSharedPtr<FNPCVantageQueryResult> Result;
 };
 
-USTRUCT(meta = (DisplayName = "NPC: Find Vantage Point (EQS)", Category = "NPC"))
+USTRUCT(meta = (DisplayName = "NPC: Run EQS Query (Best Location)", Category = "NPC"))
 struct FNPCFindVantagePointTask : public FStateTreeTaskCommonBase
 {
 	GENERATED_BODY()
@@ -268,19 +409,23 @@ struct FNPCMoveToPointTaskInstanceData
 	UPROPERTY(EditAnywhere, Category = "Context")
 	TObjectPtr<AAIController> AIController;
 
-	/** ENTRADA: destino. Debe enlazarse a "VantagePoint" de la tarea EQS */
+	/** ENTRADA: destino. Debe enlazarse a "BestLocation" de la tarea EQS */
 	UPROPERTY(EditAnywhere, Category = "Input")
 	FVector Destination = FVector::ZeroVector;
 
-	/** ENTRADA (opcional): si está enlazado a "bHasResult", no se mueve hasta que el EQS responda */
+	/** Enlázalo a "bHasResult" de la tarea EQS: no se mueve hasta que el EQS responda */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	bool bDestinationValid = true;
+
+	/** Objetivo a mirar mientras se mueve (opcional). Enlázalo a TargetActor; si está vacío usa al jugador */
+	UPROPERTY(EditAnywhere, Category = "Parameter")
+	TObjectPtr<AActor> FocusTarget;
 
 	/** Distancia para considerar que llegó */
 	UPROPERTY(EditAnywhere, Category = "Parameter", meta = (Units = "cm", ClampMin = 0))
 	float AcceptanceRadius = 50.0f;
 
-	/** Mantener la mirada (y la vista de la percepción) en el jugador mientras se reposiciona */
+	/** Mantener la mirada (y la vista de la percepción) en el objetivo mientras se reposiciona */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	bool bFacePlayer = true;
 
@@ -288,8 +433,23 @@ struct FNPCMoveToPointTaskInstanceData
 	UPROPERTY(EditAnywhere, Category = "Parameter", meta = (Units = "cm", ClampMin = 0))
 	float RepathDistance = 100.0f;
 
+	/** Al llegar, esperar HoldTime y terminar con Succeeded (para que la Cadena de Markov vuelva a decidir) */
+	UPROPERTY(EditAnywhere, Category = "Parameter")
+	bool bFinishOnArrival = true;
+
+	/** Segundos que se queda en la posición antes de terminar */
+	UPROPERTY(EditAnywhere, Category = "Parameter", meta = (Units = "s", ClampMin = 0))
+	float HoldTime = 1.5f;
+
+	/** Si el EQS no da un punto en este tiempo la tarea falla (0 = esperar siempre) */
+	UPROPERTY(EditAnywhere, Category = "Parameter", meta = (Units = "s", ClampMin = 0))
+	float MaxWaitForDestination = 4.0f;
+
 	FVector LastRequestedDestination = FVector::ZeroVector;
 	bool bHasRequested = false;
+	bool bArrived = false;
+	float WaitElapsed = 0.0f;
+	float HoldRemaining = 0.0f;
 };
 
 USTRUCT(meta = (DisplayName = "NPC: Move To Point", Category = "NPC"))

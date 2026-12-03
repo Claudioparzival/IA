@@ -28,7 +28,7 @@ ANPCAIController::ANPCAIController()
 	// percepción: sentido de vista. Usa trazas de visibilidad, así que respeta obstáculos (línea de visión real)
 	SightConfig = CreateDefaultSubobject<UAISenseConfig_Sight>(TEXT("SightConfig"));
 	SightConfig->SightRadius = 1500.0f;
-	SightConfig->LoseSightRadius = 1800.0f;
+	SightConfig->LoseSightRadius = 2000.0f;
 	SightConfig->PeripheralVisionAngleDegrees = 60.0f;
 	SightConfig->SetMaxAge(5.0f);
 	SightConfig->DetectionByAffiliation.bDetectEnemies = true;
@@ -63,7 +63,7 @@ void ANPCAIController::OnPossess(APawn* InPawn)
 void ANPCAIController::OnTargetPerceptionUpdated(AActor* Actor, FAIStimulus Stimulus)
 {
 	// sólo nos interesa el jugador
-	const APawn* SensedPawn = Cast<APawn>(Actor);
+	APawn* SensedPawn = Cast<APawn>(Actor);
 	if (!SensedPawn || !SensedPawn->IsPlayerControlled())
 	{
 		return;
@@ -77,28 +77,43 @@ void ANPCAIController::OnTargetPerceptionUpdated(AActor* Actor, FAIStimulus Stim
 		GetWorldTimerManager().ClearTimer(LoseSightTimer);
 
 		// el StateTree sólo se entera cuando el jugador entra al cono de visión
-		if (!bCanSeePlayer)
+		if (!bHasTarget)
 		{
-			bCanSeePlayer = true;
-			UE_LOG(LogIA, Log, TEXT("%s: jugador visto"), *GetNameSafe(GetPawn()));
-			StateTreeAI->SendStateTreeEvent(TAG_NPC_Perception_PlayerSeen);
+			SetTarget(SensedPawn, true);
 		}
 	}
-	else if (bCanSeePlayer && !GetWorldTimerManager().IsTimerActive(LoseSightTimer))
+	else if (bHasTarget && !GetWorldTimerManager().IsTimerActive(LoseSightTimer))
 	{
-		// salió del cono: confirmamos la pérdida tras LoseSightDelay segundos sin volver a verlo
-		GetWorldTimerManager().SetTimer(LoseSightTimer, this, &ANPCAIController::OnLoseSightTimerExpired, FMath::Max(LoseSightDelay, KINDA_SMALL_NUMBER));
+		if (LoseSightDelay <= 0.0f)
+		{
+			SetTarget(nullptr, false);
+		}
+		else
+		{
+			// salió del cono: confirmamos la pérdida tras LoseSightDelay segundos sin volver a verlo
+			GetWorldTimerManager().SetTimer(LoseSightTimer, this, &ANPCAIController::OnLoseSightTimerExpired, LoseSightDelay);
+		}
 	}
 }
 
 void ANPCAIController::OnLoseSightTimerExpired()
 {
-	if (bPlayerSensed || !bCanSeePlayer)
+	if (!bPlayerSensed && bHasTarget)
 	{
-		return;
+		SetTarget(nullptr, false);
 	}
+}
 
-	bCanSeePlayer = false;
-	UE_LOG(LogIA, Log, TEXT("%s: jugador perdido"), *GetNameSafe(GetPawn()));
-	StateTreeAI->SendStateTreeEvent(TAG_NPC_Perception_PlayerLost);
+void ANPCAIController::SetTarget(AActor* NewTarget, bool bNewHasTarget)
+{
+	TargetActor = NewTarget;
+	bHasTarget = bNewHasTarget;
+
+	UE_LOG(LogIA, Log, TEXT("%s: jugador %s"), *GetNameSafe(GetPawn()), bHasTarget ? TEXT("visto") : TEXT("perdido"));
+
+	// 1) parámetros del StateTree (TargetActor / bHasTarget) vía la tarea global
+	OnTargetChanged.Broadcast(TargetActor, bHasTarget);
+
+	// 2) evento para las transiciones
+	StateTreeAI->SendStateTreeEvent(bHasTarget ? TAG_NPC_Perception_PlayerSeen : TAG_NPC_Perception_PlayerLost);
 }
